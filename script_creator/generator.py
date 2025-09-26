@@ -2,6 +2,8 @@ import math
 import random
 from dataclasses import dataclass, asdict
 from typing import List, Literal, Optional, Dict, Any
+import re
+import sys
 
 
 ListicleType = Literal["listicle", "meme"]
@@ -23,7 +25,14 @@ class GenerationConfig:
     list_count: Optional[int] = None  # 3 or 5 for listicle; auto if None
     seed: Optional[int] = None
     wpm: Optional[int] = None  # words per minute; auto if None
-    format: Literal["text", "json"] = "text"
+    format: Literal["text", "json", "markdown"] = "text"
+    # LLM related
+    engine: Literal["heuristic", "llm"] = "heuristic"
+    provider: Optional[str] = None  # "openrouter" | "ollama" | custom
+    model: Optional[str] = None
+    api_base: Optional[str] = None
+    api_key: Optional[str] = None
+    debug: bool = False
 
 
 def estimate_wpm(cfg: GenerationConfig) -> int:
@@ -182,6 +191,66 @@ def build_listicle_points(rng: random.Random, topic: str, cfg: GenerationConfig,
     return points
 
 
+# ---- Metadata helpers (titles, description, keywords)
+def build_alt_titles(rng: random.Random, cfg: GenerationConfig, count: int, n_points: Optional[int] = None) -> List[str]:
+    n = n_points if n_points else pick_list_count(cfg)
+    t = cfg.topic.title()
+    dur = cfg.length_seconds
+    variants = [
+        f"{n} {t} Tips in {dur}s",
+        f"{t}: {n} Fast Wins",
+        f"{t} — {n} Things You Need Now",
+        f"{t} in {dur}s: {n} Tricks",
+        f"{t} Starter Pack ({n} moves)",
+        f"{t}: Do These {n} First",
+    ] if cfg.type == "listicle" else [
+        f"{t} Meme: It Just Works",
+        f"When {t} Hits Different",
+        f"POV: You Finally Get {t}",
+        f"{t} Explained Poorly (Meme)",
+    ]
+    rng.shuffle(variants)
+    out = []
+    for v in variants:
+        if v not in out:
+            out.append(v)
+        if len(out) >= count:
+            break
+    # pad if needed
+    while len(out) < count:
+        out.append(f"{t} — Quick Take {len(out)+1}")
+    return out[:count]
+
+
+def build_description(rng: random.Random, cfg: GenerationConfig, n_points: Optional[int] = None) -> str:
+    t = cfg.topic
+    n = n_points if n_points else pick_list_count(cfg)
+    if cfg.type == "listicle":
+        body = f"A fast {n}-tip breakdown on {t} with practical, no-fluff examples."
+    else:
+        body = f"An absurd meme take on {t} with a vivid, scroll-stopping visual."
+    plat = "TikTok & Shorts" if cfg.platform == "both" else ("TikTok" if cfg.platform == "tiktok" else "YouTube Shorts")
+    cta = " Like, save, and share if helpful." if cfg.include_cta else ""
+    return f"{body} Made for {plat} viewers in under {cfg.length_seconds}s.{cta}"
+
+
+def build_keywords(rng: random.Random, cfg: GenerationConfig) -> List[str]:
+    t = cfg.topic.lower()
+    base = [t, f"{t} tips", f"{t} tricks", f"{t} guide", f"{t} hack", f"{t} basics", f"{t} tutorial"]
+    platform_words = []
+    if cfg.platform in ("tiktok", "both"):
+        platform_words += ["tiktok", "fyp", "tiktok tips"]
+    if cfg.platform in ("youtube", "both"):
+        platform_words += ["youtube shorts", "shorts", "how to"]
+    type_words = ["listicle", "quick tips"] if cfg.type == "listicle" else ["meme", "funny", "absurd"]
+    tone_words = {"educational": ["learn", "explain"], "hype": ["viral", "trending"], "curious": ["did you know"], "playful": ["fun"], "sarcastic": ["hot take"]}.get(cfg.tone, [])
+    pool = list(dict.fromkeys(base + platform_words + type_words + tone_words))
+    rng.shuffle(pool)
+    # ensure 8-12 keywords
+    need = max(8, min(12, len(pool)))
+    return pool[:need]
+
+
 def compress_to_budget(lines: List[str], budget_words: int) -> List[str]:
     # Heuristic: trim lines until total within budget; shorten long lines.
     def count_words(s: str) -> int:
@@ -220,6 +289,61 @@ def compress_to_budget(lines: List[str], budget_words: int) -> List[str]:
     # Final pass: hard truncate words in the longest line
     if total > budget_words and lines:
         # find longest line
+        longest_i = max(range(len(lines)), key=lambda i: count_words(lines[i]))
+        words = lines[longest_i].split()
+        keep = max(5, budget_words - (total - len(words)))
+        lines[longest_i] = " ".join(words[:keep]) + "…"
+
+    return lines
+
+
+def compress_preserve_points(lines: List[str], budget_words: int) -> List[str]:
+    # Trim while preserving numbered list items like "1) ...".
+    def count_words(s: str) -> int:
+        return max(0, len(s.strip().split()))
+
+    def is_point(s: str) -> bool:
+        return bool(re.match(r"^\s*\d+[\).:-]", s))
+
+    total = sum(count_words(l) for l in lines)
+    if total <= budget_words:
+        return lines
+
+    # Remove example clauses first
+    trimmed = []
+    for l in lines:
+        if " Example:" in l and total > budget_words:
+            before, _ = l.split(" Example:", 1)
+            total -= count_words(l) - count_words(before)
+            trimmed.append(before)
+        else:
+            trimmed.append(l)
+    lines = trimmed
+    if total <= budget_words:
+        return lines
+
+    # Drop CTA if present
+    if lines and (lines[-1].lower().startswith("cta:") or lines[-1].lower().startswith("follow") or lines[-1].lower().startswith("like ")):
+        total -= count_words(lines[-1])
+        lines = lines[:-1]
+        if total <= budget_words:
+            return lines
+
+    # Truncate longest non-numbered lines first
+    for _ in range(3):
+        if total <= budget_words:
+            break
+        candidates = [i for i, l in enumerate(lines) if not is_point(l)] or list(range(len(lines)))
+        longest_i = max(candidates, key=lambda i: count_words(lines[i]))
+        words = lines[longest_i].split()
+        if len(words) <= 6:
+            continue
+        keep = max(6, int(len(words) * 0.75))
+        total -= len(words) - keep
+        lines[longest_i] = " ".join(words[:keep]) + "…"
+
+    # Final absolute truncate
+    if total > budget_words and lines:
         longest_i = max(range(len(lines)), key=lambda i: count_words(lines[i]))
         words = lines[longest_i].split()
         keep = max(5, budget_words - (total - len(words)))
@@ -270,10 +394,11 @@ def generate_listicle(cfg: GenerationConfig, rng: random.Random) -> Dict[str, An
     cta = build_cta_lines(rng, cfg)
     lines = hook + points + cta
     budget = target_word_budget(cfg)
-    lines = compress_to_budget(lines, budget)
+    lines = compress_preserve_points(lines, budget)
     broll = build_broll_prompts(points, cfg.topic, cfg)
     beats = timestamp_beats(lines, cfg)
     title = f"{n} {cfg.topic.title()} Tips in {cfg.length_seconds}s"
+    meta_rng = random.Random((cfg.seed or 0) + 17)
     return {
         "type": "listicle",
         "title": title,
@@ -283,6 +408,9 @@ def generate_listicle(cfg: GenerationConfig, rng: random.Random) -> Dict[str, An
         "broll_prompts": broll,
         "cta_included": cfg.include_cta,
         "word_budget": target_word_budget(cfg),
+        "alt_titles": build_alt_titles(meta_rng, cfg, 3, n),
+        "description": build_description(meta_rng, cfg, n),
+        "keywords": build_keywords(meta_rng, cfg),
     }
 
 
@@ -334,6 +462,7 @@ def generate_absurd_meme(cfg: GenerationConfig, rng: random.Random) -> Dict[str,
     lines = compress_to_budget(beats_text, budget)
     beats = timestamp_beats(lines, cfg)
 
+    meta_rng = random.Random((cfg.seed or 0) + 23)
     return {
         "type": "meme",
         "title": f"Absurd {cfg.topic.title()} Meme in {cfg.length_seconds}s",
@@ -343,6 +472,9 @@ def generate_absurd_meme(cfg: GenerationConfig, rng: random.Random) -> Dict[str,
         "beats": beats,
         "cta_included": cfg.include_cta,
         "word_budget": target_word_budget(cfg),
+        "alt_titles": build_alt_titles(meta_rng, cfg, 3),
+        "description": build_description(meta_rng, cfg),
+        "keywords": build_keywords(meta_rng, cfg),
     }
 
 
@@ -353,22 +485,332 @@ def to_text(script: Dict[str, Any], cfg: GenerationConfig) -> str:
     if script.get("type") == "meme" and script.get("image_prompt"):
         out.append(f"Image Prompt: {script['image_prompt']}")
     out.append("")
+    if script.get("alt_titles"):
+        out.append("Alt Titles:")
+        for t in script["alt_titles"]:
+            out.append(f"- {t}")
+        out.append("")
+    if script.get("description"):
+        out.append("Description:")
+        out.append(script["description"])
+        out.append("")
+    if script.get("keywords"):
+        out.append("Keywords:")
+        out.append(", ".join(script["keywords"]))
+        out.append("")
     out.append("Script:")
     for b in script.get("beats", []):
         out.append(f"[{b['start']:.2f}-{b['end']:.2f}s] {b['line']}")
     return "\n".join(out)
 
 
+def to_markdown(script: Dict[str, Any], cfg: GenerationConfig) -> str:
+    title = script.get("title", "Short Script")
+    topic = script.get("topic", cfg.topic)
+    lines = script.get("beats", [])
+    parts = [f"# {title}", "", f"Topic: {topic}"]
+    if script.get("type") == "meme" and script.get("image_prompt"):
+        parts += ["", f"> Image Prompt: {script['image_prompt']}"]
+    if script.get("alt_titles"):
+        parts += ["", "## Alt Titles"]
+        for t in script["alt_titles"]:
+            parts.append(f"- {t}")
+    if script.get("description"):
+        parts += ["", "## Description", script["description"]]
+    if script.get("keywords"):
+        parts += ["", "## Keywords", ", ".join(script["keywords"])]
+    parts += ["", "## Script"]
+    for b in lines:
+        parts.append(f"- [{b['start']:.2f}–{b['end']:.2f}s] {b['line']}")
+    return "\n".join(parts)
+
+
 def generate_script(cfg: GenerationConfig) -> Dict[str, Any]:
-    rng = random.Random(cfg.seed)
-    if cfg.type == "listicle":
-        data = generate_listicle(cfg, rng)
+    # If LLM is requested, surface errors instead of falling back
+    if cfg.engine == "llm":
+        data = generate_with_llm(cfg)
     else:
-        data = generate_absurd_meme(cfg, rng)
+        rng = random.Random(cfg.seed)
+        data = (
+            generate_listicle(cfg, rng)
+            if cfg.type == "listicle"
+            else generate_absurd_meme(cfg, rng)
+        )
 
     if cfg.format == "json":
         return data
     else:
-        # Also include text for convenience
-        return {**data, "text": to_text(data, cfg)}
+        # Include both text and markdown representations for convenience
+        return {**data, "text": to_text(data, cfg), "markdown": to_markdown(data, cfg)}
 
+
+# =============== LLM backend ===============
+import json
+import os
+import urllib.request
+import urllib.error
+
+
+def _default_provider_from_env() -> Optional[str]:
+    # Prefer OpenRouter if key provided; otherwise Ollama if running locally
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return "openrouter"
+    if os.environ.get("OLLAMA_BASE_URL") or True:
+        # Assume Ollama might be available locally; user can adjust
+        return "ollama"
+    return None
+
+
+def _provider_config(cfg: GenerationConfig) -> Dict[str, Any]:
+    provider = cfg.provider or _default_provider_from_env() or "ollama"
+    if provider == "openrouter":
+        return {
+            "name": "openrouter",
+            "api_base": cfg.api_base or "https://openrouter.ai/api/v1",
+            "model": cfg.model or "meta-llama/llama-3.1-8b-instruct:free",
+            "api_key": cfg.api_key or os.environ.get("OPENROUTER_API_KEY"),
+        }
+    elif provider == "ollama":
+        return {
+            "name": "ollama",
+            "api_base": cfg.api_base or os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434"),
+            "model": cfg.model or os.environ.get("OLLAMA_MODEL", "llama3.1"),
+            "api_key": None,
+        }
+    else:
+        # Custom-compatible OpenAI-style base
+        return {
+            "name": provider,
+            "api_base": cfg.api_base or os.environ.get("API_BASE"),
+            "model": cfg.model or os.environ.get("MODEL", "llama3.1"),
+            "api_key": cfg.api_key or os.environ.get("API_KEY"),
+        }
+
+
+def _llm_chat(provider: Dict[str, Any], messages: List[Dict[str, str]], debug: bool = False) -> str:
+    name = provider["name"]
+    base = provider["api_base"]
+    model = provider["model"]
+
+    if name == "openrouter":
+        if not provider.get("api_key"):
+            raise RuntimeError("OPENROUTER_API_KEY is missing. Set it via env or --api-key.")
+        url = f"{base}/chat/completions"
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.8,
+        }
+        req = urllib.request.Request(url, method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Authorization", f"Bearer {provider['api_key']}")
+        req.add_header("HTTP-Referer", "https://local-script-creator")
+        req.add_header("X-Title", "Script Creator")
+        data = json.dumps(payload).encode("utf-8")
+        try:
+            with urllib.request.urlopen(req, data=data, timeout=60) as resp:
+                raw = resp.read().decode("utf-8")
+                if debug:
+                    print(f"[DEBUG] OpenRouter request -> {url}\nModel: {model}\nPayload chars: {len(data)}", file=sys.stderr)
+                    print(f"[DEBUG] OpenRouter response (first 800 chars):\n{raw[:800]}", file=sys.stderr)
+                body = json.loads(raw)
+        except urllib.error.HTTPError as he:
+            msg = he.read().decode("utf-8", errors="ignore") if hasattr(he, "read") else str(he)
+            raise RuntimeError(f"OpenRouter HTTP {he.code}: {msg}")
+        except urllib.error.URLError as ue:
+            raise RuntimeError(f"Network error contacting OpenRouter: {ue.reason}")
+        return body["choices"][0]["message"]["content"]
+
+    if name == "ollama":
+        url = f"{base.rstrip('/')}/api/chat"
+        payload = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "options": {"temperature": 0.7},
+        }
+        req = urllib.request.Request(url, method="POST")
+        req.add_header("Content-Type", "application/json")
+        data = json.dumps(payload).encode("utf-8")
+        try:
+            with urllib.request.urlopen(req, data=data, timeout=120) as resp:
+                raw = resp.read().decode("utf-8")
+                if debug:
+                    print(f"[DEBUG] Ollama request -> {url}\nModel: {model}\nPayload chars: {len(data)}", file=sys.stderr)
+                    print(f"[DEBUG] Ollama response (first 800 chars):\n{raw[:800]}", file=sys.stderr)
+                body = json.loads(raw)
+        except urllib.error.URLError as ue:
+            raise RuntimeError(
+                "Could not reach Ollama at "
+                + base
+                + ". Ensure 'ollama serve' is running and the model is pulled (e.g., 'ollama pull "
+                + model
+                + "')."
+            )
+        return body.get("message", {}).get("content", "")
+
+    # Fallback: OpenAI-compatible
+    url = f"{base}/chat/completions"
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.8,
+    }
+    req = urllib.request.Request(url, method="POST")
+    req.add_header("Content-Type", "application/json")
+    if provider.get("api_key"):
+        req.add_header("Authorization", f"Bearer {provider['api_key']}")
+    data = json.dumps(payload).encode("utf-8")
+    try:
+        with urllib.request.urlopen(req, data=data, timeout=60) as resp:
+            raw = resp.read().decode("utf-8")
+            if debug:
+                print(f"[DEBUG] Provider request -> {url}\nModel: {model}\nPayload chars: {len(data)}", file=sys.stderr)
+                print(f"[DEBUG] Provider response (first 800 chars):\n{raw[:800]}", file=sys.stderr)
+            body = json.loads(raw)
+    except urllib.error.HTTPError as he:
+        msg = he.read().decode("utf-8", errors="ignore") if hasattr(he, "read") else str(he)
+        raise RuntimeError(f"Provider HTTP {he.code}: {msg}")
+    except urllib.error.URLError as ue:
+        raise RuntimeError(f"Network error contacting provider at {base}: {ue.reason}")
+    return body["choices"][0]["message"]["content"]
+
+
+def _build_llm_messages(cfg: GenerationConfig) -> List[Dict[str, str]]:
+    list_count = pick_list_count(cfg)
+    system = (
+        "You are a top-tier short-form video scriptwriter for TikTok and YouTube Shorts. "
+        "You optimize hooks, clarity, retention, and concise language. "
+        "Always return STRICT JSON ONLY with keys: title (string), lines (array of strings), alt_titles (array of 3 strings), description (string), keywords (array of 8-12 strings)"
+        + (", image_prompt (string)" if cfg.type == "meme" else "")
+        + ". Do not include timestamps or explanations. No markdown, no code fences."
+    )
+
+    style = f"platform={cfg.platform}; tone={cfg.tone}; audience={cfg.audience}; language={cfg.language}"
+    if cfg.type == "listicle":
+        user = (
+            f"Create a {list_count}-point listicle script about '{cfg.topic}'. Duration target: {cfg.length_seconds}s. "
+            f"Return JSON with 'title' and 'lines'. 'lines' MUST be exactly {list_count + 1} or {list_count + 2} items in this order: "
+            f"1) A hook line starting with 'HOOK:'. 2) Exactly {list_count} numbered items labeled '1) ...' through '{list_count}) ...'. "
+            f"3) Optionally one CTA line starting with 'CTA:' as the last line. Each line is ONE sentence, ≤ 16 words, no emojis, no hashtags. "
+            f"Also include: 'alt_titles' (3 strong alternatives), a concise 'description', and 8–12 'keywords' aiding discoverability. Style: {style}."
+        )
+    else:
+        user = (
+            f"Create an absurd meme script about '{cfg.topic}' with a vivid image description. "
+            f"Duration target: {cfg.length_seconds}s. Use 3–5 short beats. Include an 'image_prompt' field describing the meme image. "
+            f"Keep it funny and a bit surreal; avoid being mean. Also include 'alt_titles' (3), 'description', and 8–12 'keywords'. Style: {style}."
+        )
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+
+
+def _extract_json(s: str) -> Dict[str, Any]:
+    s = s.strip()
+    # Strip fences if present
+    if s.startswith("```"):
+        s = s.split("```", 2)[1]
+    # Find first { and last }
+    start = s.find("{")
+    end = s.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        s = s[start : end + 1]
+    try:
+        return json.loads(s)
+    except Exception:
+        # Try to coerce simple arrays
+        return {"title": "", "lines": [s]}
+
+
+def generate_with_llm(cfg: GenerationConfig) -> Dict[str, Any]:
+    provider = _provider_config(cfg)
+    messages = _build_llm_messages(cfg)
+    raw = _llm_chat(provider, messages, debug=cfg.debug)
+    data = _extract_json(raw)
+
+    title = data.get("title") or (
+        f"{pick_list_count(cfg)} {cfg.topic.title()} Tips" if cfg.type == "listicle" else f"{cfg.topic.title()} Meme"
+    )
+    lines = [str(x).strip() for x in data.get("lines", []) if str(x).strip()]
+    
+    if cfg.type == "listicle":
+        rng = random.Random(cfg.seed)
+        lines = _shape_listicle_lines_llm(lines, pick_list_count(cfg), cfg, rng)
+    if not lines:
+        # fallback minimal lines
+        lines = [f"{cfg.topic.title()} in {cfg.length_seconds}s", build_mini_fact(random.Random(cfg.seed or 0), cfg.topic, cfg.audience)]
+
+    # Fit to budget and timestamp
+    budget = target_word_budget(cfg)
+    if cfg.type == "listicle":
+        lines = compress_preserve_points(lines, budget)
+    else:
+        lines = compress_to_budget(lines, budget)
+    beats = timestamp_beats(lines, cfg)
+
+    # Metadata fallbacks if missing
+    meta_rng = random.Random((cfg.seed or 0) + 31)
+    alt_titles = data.get("alt_titles") or build_alt_titles(meta_rng, cfg, 3)
+    description = data.get("description") or build_description(meta_rng, cfg)
+    keywords = data.get("keywords") or build_keywords(meta_rng, cfg)
+
+    payload: Dict[str, Any] = {
+        "type": cfg.type,
+        "title": title,
+        "topic": cfg.topic,
+        "lines": lines,
+        "beats": beats,
+        "cta_included": cfg.include_cta,
+        "word_budget": budget,
+        "provider": provider["name"],
+        "model": provider.get("model"),
+        "alt_titles": alt_titles,
+        "description": description,
+        "keywords": keywords,
+    }
+
+    if cfg.type == "meme":
+        if data.get("image_prompt"):
+            payload["image_prompt"] = str(data["image_prompt"])[:400]
+
+    return payload
+
+
+def _shape_listicle_lines_llm(raw_lines: List[str], n: int, cfg: GenerationConfig, rng: random.Random) -> List[str]:
+    hook = None
+    points: Dict[int, str] = {}
+    cta = None
+
+    for l in raw_lines:
+        s = l.strip()
+        if s.lower().startswith("hook:") and not hook:
+            hook = s
+            continue
+        if s.lower().startswith("cta:"):
+            cta = s
+            continue
+        m = re.match(r"^\s*(\d+)[\).:-]\s*(.+)$", s)
+        if m:
+            idx = int(m.group(1))
+            text = m.group(2).strip()
+            if 1 <= idx <= n and idx not in points and text:
+                points[idx] = f"{idx}) {text}"
+
+    if not hook:
+        hook = f"HOOK: {build_hook_lines(rng, cfg.topic, cfg)[0]}"
+
+    ordered = []
+    for i in range(1, n + 1):
+        if i in points:
+            ordered.append(points[i])
+        else:
+            filler = build_listicle_points(rng, cfg.topic, cfg, 1)[0]
+            filler = re.sub(r"^\s*\d+[\).:-]\s*", "", filler)
+            ordered.append(f"{i}) {filler}")
+
+    if cfg.include_cta and not cta:
+        cta = f"CTA: {build_cta_lines(rng, cfg)[0]}"
+
+    return [hook] + ordered + ([cta] if cta else [])
